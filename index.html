@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>X32 Live EQ Helper</title>
+<style>
+:root{--bg:#11151a;--panel:#1a2028;--line:#2c3541;--fg:#e8edf2;--dim:#92a0af;--lcd:#7fd4ff;--warn:#ffb020;--bad:#ff5d5d;color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,Segoe UI,Roboto,sans-serif}
+main{max-width:1100px;margin:auto;padding:16px;display:grid;gap:14px}
+h1{font-size:20px;margin:0}h2{font-size:13px;margin:0 0 8px;text-transform:uppercase;letter-spacing:.08em;color:var(--dim)}
+.bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+button,select{font:inherit;color:var(--fg);background:var(--panel);border:1px solid var(--line);border-radius:4px;padding:8px 12px;max-width:100%}
+button{cursor:pointer}button.on{background:var(--lcd);border-color:var(--lcd);color:#08131a;font-weight:600}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--lcd);outline-offset:2px}
+button:disabled{opacity:.45;cursor:default}
+section{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:12px;min-width:0}
+canvas{width:100%;height:320px;display:block;background:#0b0e12;border-radius:4px}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:14px}
+.scroll{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
+th{color:var(--dim);font-weight:500;font-size:13px}
+td.v{color:var(--lcd);font-family:ui-monospace,Consolas,monospace}
+.live{color:var(--bad);font-weight:700}
+p{margin:6px 0;color:var(--dim)}#msg{color:var(--warn);margin:0}
+#read{font-family:ui-monospace,Consolas,monospace;color:var(--lcd);min-height:1.4em}
+label{color:var(--dim)}
+@media (max-width:600px){main{padding:10px}canvas{height:240px}th,td{padding:6px 4px;font-size:13px}section{padding:10px}}
+</style>
+</head>
+<body>
+<main>
+<div class="bar">
+  <h1>X32 Live EQ Helper</h1>
+  <button id="start" class="on">Start listening</button>
+  <select id="dev" aria-label="Audio input"><option value="">Default input</option></select>
+  <select id="ch" aria-label="Input channel" hidden><option value="0">Input ch 1 / L</option><option value="1">Input ch 2 / R</option></select>
+  <button id="freeze" disabled>Freeze graph</button>
+</div>
+<p id="msg" role="status"></p>
+<section>
+  <canvas id="cv" aria-label="Live frequency spectrum with EQ curve"></canvas>
+  <div id="read">Press Start, then allow the microphone. Hover or tap the graph to read a frequency.</div>
+  <p>Blue: live sound. Grey: peak hold. Orange: the shape of the EQ selected under "Starting points" (its own ±15 dB scale, 0 dB at the middle).</p>
+</section>
+<div class="cols">
+<section>
+  <h2>Feedback finder</h2>
+  <div class="bar">
+    <label for="sens">Sensitivity</label><input type="range" id="sens" min="10" max="30" value="18">
+    <button id="clear">Clear list</button>
+  </div>
+  <div class="scroll"><table><thead><tr><th>Ringing at</th><th>PEQ freq</th><th>Gain</th><th>Q</th><th>31-band GEQ</th><th></th></tr></thead><tbody id="fb"></tbody></table></div>
+  <p>Ring out with no music playing. Raise the level slowly, stop at the first ring, cut, then carry on. Held notes can look like feedback.</p>
+  <p>Use PEQ on the bus or main (6 bands), or a GEQ from the FX rack. Start at the gain shown and go deeper only if it still rings.</p>
+</section>
+<section>
+  <h2>Tone check</h2>
+  <button id="cap" disabled>Listen for 8 seconds</button>
+  <div class="scroll"><table><thead><tr><th>Area</th><th>PEQ freq</th><th>Gain</th><th>Q</th></tr></thead><tbody id="tone"></tbody></table></div>
+  <p id="toneNote">Play one source on its own (or the whole mix). This flags areas that stick out compared with the rest of that sound. Treat them as places to try, and trust your ears.</p>
+</section>
+</div>
+<section>
+  <h2>Starting points</h2>
+  <div class="bar" id="src"></div>
+  <div class="scroll"><table><thead><tr><th>Band</th><th>Type</th><th>Freq</th><th>Gain</th><th>Q</th><th>What it does</th></tr></thead><tbody id="eq"></tbody></table></div>
+  <p>Dial these in on the channel EQ, then adjust by ear. Set gain staging first.</p>
+</section>
+</main>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+// X32 encoder steps: 201 log steps from 20 Hz to 20 kHz
+const snap=f=>20*Math.pow(1000,Math.max(0,Math.min(200,Math.round(200*Math.log(f/20)/Math.log(1000))))/200);
+const hz=f=>f>=1000?(f/1000).toFixed(2)+" kHz":(f<100?f.toFixed(1):Math.round(f))+" Hz";
+const db=g=>(g>0?"+":"")+g.toFixed(2)+" dB";
+const GEQ=[20,25,31.5,40,50,63,80,100,125,160,200,250,315,400,500,630,800,1000,1250,1600,2000,2500,3150,4000,5000,6300,8000,10000,12500,16000,20000];
+const geq=f=>GEQ.reduce((a,b)=>Math.abs(Math.log(b/f))<Math.abs(Math.log(a/f))?b:a);
+
+// [type, freq, gain, Q, purpose]; first row is the preamp low cut
+const SRC={
+"Vocal":[["LCut",100],["PEQ",250,-3,1.5,"Less mud"],["PEQ",800,-2,2,"Less boxiness"],["PEQ",3500,2,1.2,"Clarity"],["HShv",10000,2,0,"Air (watch for feedback)"]],
+"Speech / lapel":[["LCut",130],["PEQ",200,-3,1.2,"Less boom"],["PEQ",500,-3,2,"Less hollow sound"],["PEQ",2800,2,1,"Intelligibility"],["PEQ",6500,-2,2.5,"Soften S sounds"]],
+"Kick":[["LCut",30],["PEQ",60,3,1.2,"Thump"],["PEQ",350,-6,1.5,"Remove cardboard"],["PEQ",3500,3,1.5,"Beater click"],["HCut",10000,null,null,"Less cymbal spill"]],
+"Snare":[["LCut",90],["PEQ",200,2,1.5,"Body"],["PEQ",500,-3,2,"Less boxiness"],["PEQ",5000,3,1.2,"Crack"],["HShv",9000,2,0,"Sizzle"]],
+"Toms":[["LCut",60],["PEQ",100,2,1.5,"Weight (move to suit tom size)"],["PEQ",400,-5,1.5,"Remove boxiness"],["PEQ",4000,3,1.5,"Attack"],["HCut",10000,null,null,"Less cymbal spill"]],
+"Overheads":[["LCut",250],["PEQ",400,-3,1,"Less clutter"],["PEQ",1000,-1,1.5,"Less clang"],["PEQ",3500,-2,2,"Less harshness"],["HShv",10000,2,0,"Shimmer"]],
+"Bass":[["LCut",35],["PEQ",80,2,1.2,"Fundamental"],["PEQ",250,-3,1.5,"Less mud"],["PEQ",800,2,1.5,"Note definition"],["HCut",6000,null,null,"Less hiss and clank"]],
+"Acoustic gtr":[["LCut",100],["PEQ",200,-3,1.5,"Less boom"],["PEQ",800,-2,2,"Less honk"],["PEQ",2500,-2,2,"Less pickup quack"],["HShv",8000,2,0,"Sparkle"]],
+"Electric gtr":[["LCut",100],["PEQ",250,-2,1.2,"Less mud"],["PEQ",800,0,1.5,"Leave flat to begin"],["PEQ",2500,2,1.2,"Cut through"],["HCut",8000,null,null,"Less fizz"]],
+"Keys":[["LCut",60],["PEQ",250,-2,1,"Make room for bass"],["PEQ",800,0,1.5,"Leave flat to begin"],["PEQ",3000,-2,1,"Make room for vocals"],["HShv",10000,1,0,"Brightness"]]};
+let cur="Vocal";
+function showSrc(){
+  [...$("src").children].forEach(b=>{b.classList.toggle("on",b.textContent===cur);b.setAttribute("aria-pressed",b.textContent===cur)});
+  const names=["Low cut","Low","LoMid","HiMid","High"];
+  $("eq").innerHTML=SRC[cur].map((r,i)=>`<tr><td>${names[i]}</td><td>${r[0]}</td><td class="v">${hz(snap(r[1]))}</td><td class="v">${r[2]==null?"–":db(r[2])}</td><td class="v">${r[3]?r[3].toFixed(1):"–"}</td><td>${i?r[4]:"Preamp page. Removes rumble"}</td></tr>`).join("");
+  draw();
+}
+// approximate response, for the on-screen shape only
+function eqDb(f){
+  let t=0;
+  for(const [type,f0,g,q] of SRC[cur]){
+    const r=f/f0;
+    if(type==="LCut")t+=-10*Math.log10(1+Math.pow(1/r,6));
+    else if(type==="HCut")t+=-10*Math.log10(1+Math.pow(r,4));
+    else if(type==="HShv")t+=g*r*r/(1+r*r);
+    else if(type==="LShv")t+=g/(1+r*r);
+    else{const x=q*(r-1/r);t+=g/(1+x*x)}
+  }
+  return t;
+}
+
+let ac,an,stream,data,peak,frozen=false,running=false,timer,tracks=[],found=[],capture=null,cursor=null;
+const cv=$("cv"),cx=cv.getContext("2d");
+const FMIN=20,FMAX=20000,TOP=-10,BOT=-110;
+const X=(f,w)=>w*Math.log(f/FMIN)/Math.log(FMAX/FMIN);
+const Y=(v,h)=>h*(TOP-Math.max(BOT,Math.min(TOP,v)))/(TOP-BOT);
+
+function draw(){
+  const w=cv.clientWidth,h=cv.clientHeight,d=devicePixelRatio||1;
+  if(cv.width!==w*d||cv.height!==h*d){cv.width=w*d;cv.height=h*d}
+  cx.setTransform(d,0,0,d,0,0);cx.clearRect(0,0,w,h);
+  cx.font="11px system-ui";cx.lineWidth=1;
+  for(const f of [50,100,200,500,1000,2000,5000,10000]){
+    const x=X(f,w);cx.strokeStyle="#232b35";cx.beginPath();cx.moveTo(x,0);cx.lineTo(x,h);cx.stroke();
+    cx.fillStyle="#92a0af";cx.fillText(f>=1000?f/1000+"k":f,x+3,h-4);
+  }
+  for(let v=-30;v>BOT;v-=20){cx.strokeStyle="#232b35";cx.beginPath();cx.moveTo(0,Y(v,h));cx.lineTo(w,Y(v,h));cx.stroke();cx.fillStyle="#92a0af";cx.fillText(v,3,Y(v,h)-3)}
+  const line=(arr,color)=>{
+    const bin=ac.sampleRate/an.fftSize;cx.strokeStyle=color;cx.lineWidth=1.5;cx.beginPath();
+    for(let x=0;x<=w;x+=2){
+      const a=FMIN*Math.pow(FMAX/FMIN,x/w),b=FMIN*Math.pow(FMAX/FMIN,(x+2)/w);
+      let i=Math.round(a/bin),j=Math.max(i,Math.round(b/bin)-1),m=-200;
+      for(;i<=j&&i<arr.length;i++)m=Math.max(m,arr[i]);
+      x?cx.lineTo(x,Y(m,h)):cx.moveTo(x,Y(m,h));
+    }
+    cx.stroke();
+  };
+  if(data){line(peak,"#667384");line(data,"#7fd4ff")}
+  cx.strokeStyle="#ffb020";cx.lineWidth=2;cx.beginPath();
+  for(let x=0;x<=w;x+=3){const y=h/2-eqDb(FMIN*Math.pow(FMAX/FMIN,x/w))/15*(h/2);x?cx.lineTo(x,y):cx.moveTo(x,y)}
+  cx.stroke();
+  for(const p of found.filter(p=>p.live)){const x=X(p.f,w);cx.strokeStyle="#ff5d5d";cx.beginPath();cx.moveTo(x,0);cx.lineTo(x,h);cx.stroke();cx.fillStyle="#ff5d5d";cx.fillText(hz(p.f),Math.min(x+4,w-60),14)}
+  if(cursor!=null){cx.strokeStyle="#e8edf2";cx.lineWidth=1;cx.beginPath();cx.moveTo(cursor,0);cx.lineTo(cursor,h);cx.stroke()}
+}
+cv.addEventListener("pointermove",point);cv.addEventListener("pointerdown",point);
+function point(e){
+  cursor=e.offsetX;const f=FMIN*Math.pow(FMAX/FMIN,cursor/cv.clientWidth);
+  $("read").textContent=`${hz(f)}  ·  nearest X32 step ${hz(snap(f))}  ·  GEQ fader ${hz(geq(f))}`;draw();
+}
+
+function detect(now){
+  const bin=ac.sampleRate/an.fftSize,th=+$("sens").value;
+  // slider right = more sensitive = less prominence needed
+  const need=40-th,seen=[];
+  const lo=Math.ceil(80/bin),hi=Math.min(data.length-2,Math.floor(12000/bin));
+  for(let i=lo;i<hi;i++){
+    const v=data[i];
+    if(v<-70||v<=data[i-1]||v<data[i+1])continue;
+    const span=Math.max(14,Math.round(i*.23)),near=[];
+    for(let j=Math.max(1,i-span);j<=Math.min(data.length-1,i+span);j++)if(Math.abs(j-i)>4)near.push(data[j]);
+    near.sort((a,b)=>a-b);
+    if(v-near[near.length>>1]<need)continue;
+    const a=data[i-1],c=data[i+1],off=.5*(a-c)/(a-2*v+c||1);
+    seen.push({f:(i+off)*bin,v});
+  }
+  seen.sort((a,b)=>b.v-a.v);
+  for(const t of tracks)t.hit=false;
+  for(const s of seen.slice(0,5)){
+    let t=tracks.find(t=>Math.abs(t.f/s.f-1)<.03);
+    if(!t){t={f:s.f,since:now,last:now};tracks.push(t)}
+    t.f=s.f;t.last=now;t.hit=true;
+  }
+  tracks=tracks.filter(t=>now-t.last<250);
+  for(const p of found)p.live=false;
+  for(const t of tracks){
+    if(t.last-t.since<900)continue;
+    let p=found.find(p=>Math.abs(p.f/t.f-1)<.04);
+    if(!p){p={f:t.f};found.unshift(p);found.length=Math.min(found.length,8)}
+    p.f=t.f;p.live=t.hit;
+  }
+  showFb();
+}
+let fbHtml="";
+function showFb(){
+  const html=found.length?found.map(p=>`<tr><td class="v">${hz(p.f)}</td><td class="v">${hz(snap(p.f))}</td><td class="v">-4.00 dB</td><td class="v">10</td><td class="v">${hz(geq(p.f))}</td><td class="${p.live?"live":""}">${p.live?"NOW":"earlier"}</td></tr>`).join(""):'<tr><td colspan="6">No ringing found yet.</td></tr>';
+  if(html!==fbHtml)$("fb").innerHTML=fbHtml=html;
+}
+
+const AREAS=[[80,"Boom"],[200,"Warmth or boom"],[315,"Mud"],[600,"Boxiness"],[1100,"Honk"],[2000,"Nasal edge"],[3500,"Harshness"],[6500,"Sibilance"],[9500,"Fizz"]];
+function analyse(avg){
+  const bin=ac.sampleRate/an.fftSize,bands=[];
+  for(let f=80;f<=10100;f*=Math.pow(2,1/3)){
+    let i=Math.max(1,Math.round(f/Math.pow(2,1/6)/bin)),j=Math.max(i,Math.round(f*Math.pow(2,1/6)/bin)),s=0;
+    for(let k=i;k<=j;k++)s+=avg[k];
+    bands.push({f,x:Math.log2(f),y:10*Math.log10(s+1e-20)});
+  }
+  if(Math.max(...bands.map(b=>b.y))<-65){$("tone").innerHTML='<tr><td colspan="4">Too quiet to judge. Turn up the input and try again.</td></tr>';return}
+  const n=bands.length,mx=bands.reduce((a,b)=>a+b.x,0)/n,my=bands.reduce((a,b)=>a+b.y,0)/n;
+  const m=bands.reduce((a,b)=>a+(b.x-mx)*(b.y-my),0)/bands.reduce((a,b)=>a+(b.x-mx)**2,0);
+  for(const b of bands)b.over=b.y-(my+m*(b.x-mx));
+  const picks=[];
+  for(const b of [...bands].sort((a,b)=>b.over-a.over)){
+    if(b.over<4||picks.length>=3)break;
+    if(picks.every(p=>Math.abs(p.x-b.x)>.9))picks.push(b);
+  }
+  $("tone").innerHTML=picks.length?picks.map(b=>{
+    const area=AREAS.reduce((a,c)=>Math.abs(Math.log(c[0]/b.f))<Math.abs(Math.log(a[0]/b.f))?c:a)[1];
+    return `<tr><td>${area}</td><td class="v">${hz(snap(b.f))}</td><td class="v">${db(-Math.min(6,Math.round(b.over*.6*4)/4))}</td><td class="v">2.0</td></tr>`}).join(""):'<tr><td colspan="4">Nothing sticks out much. No cut suggested.</td></tr>';
+}
+
+function tick(){
+  if(!running)return;
+  const now=performance.now();
+  const d=new Float32Array(an.frequencyBinCount);an.getFloatFrequencyData(d);
+  for(let i=0;i<d.length;i++)if(!isFinite(d[i]))d[i]=-160;
+  if(capture){
+    for(let i=0;i<d.length;i++)capture.sum[i]+=Math.pow(10,d[i]/10);
+    capture.n++;
+    const left=Math.ceil((capture.end-now)/1000);
+    $("cap").textContent="Listening… "+Math.max(0,left)+" s";
+    if(now>=capture.end){analyse(capture.sum.map(v=>v/capture.n));capture=null;$("cap").disabled=false;$("cap").textContent="Listen for 8 seconds"}
+  }
+  const keep=data;data=d;
+  for(let i=0;i<d.length;i++)peak[i]=Math.max(d[i],peak[i]-.4);
+  detect(now);
+  if(frozen&&keep)data=keep;
+  if(!frozen)draw();
+}
+
+let lock=null;
+async function wake(){try{lock=await navigator.wakeLock.request("screen");if(!running){lock.release();lock=null}}catch(e){}}
+document.addEventListener("visibilitychange",()=>{if(!document.hidden&&running){ac.resume();wake()}});
+async function start(){
+  stop();
+  $("msg").textContent="";
+  try{
+    if(!navigator.mediaDevices)throw new Error("this browser gives no microphone access here");
+    const id=$("dev").value;
+    stream=await navigator.mediaDevices.getUserMedia({audio:{deviceId:id?{exact:id}:undefined,echoCancellation:false,noiseSuppression:false,autoGainControl:false,channelCount:{ideal:2}}});
+    ac=new AudioContext();await ac.resume();
+    const src=ac.createMediaStreamSource(stream),split=ac.createChannelSplitter(2);
+    an=ac.createAnalyser();an.fftSize=16384;an.smoothingTimeConstant=.6;
+    const have=stream.getAudioTracks()[0].getSettings().channelCount||1;
+    if(have<2)$("ch").value="0";
+    $("ch").disabled=$("ch").hidden=have<2;
+    src.connect(split);split.connect(an,+$("ch").value);
+    peak=new Float32Array(an.frequencyBinCount).fill(-160);
+    const list=(await navigator.mediaDevices.enumerateDevices()).filter(d=>d.kind==="audioinput");
+    $("dev").replaceChildren(new Option("Default input",""),...list.filter(d=>d.deviceId&&d.deviceId!=="default").map((d,i)=>new Option(d.label||"Input "+(i+1),d.deviceId)));
+    $("dev").value=id;
+    running=true;timer=setInterval(tick,50);wake();
+    $("start").textContent="Stop";$("freeze").disabled=$("cap").disabled=false;
+  }catch(e){
+    stop();
+    $("msg").textContent="Could not start the audio input ("+(e.message||e.name)+"). Allow the microphone for this page, and check the page was opened from an https address or in Chrome or Edge on a computer.";
+  }
+}
+function stop(){
+  running=false;clearInterval(timer);lock&&lock.release().catch(()=>{});lock=null;capture=null;tracks=[];
+  stream&&stream.getTracks().forEach(t=>t.stop());ac&&ac.state!=="closed"&&ac.close();stream=null;
+  found.forEach(p=>p.live=false);showFb();
+  frozen=false;$("freeze").classList.remove("on");$("freeze").disabled=$("cap").disabled=true;
+  $("cap").textContent="Listen for 8 seconds";$("start").textContent="Start listening";
+}
+$("start").onclick=()=>running?stop():start();
+$("dev").onchange=$("ch").onchange=()=>running&&start();
+$("freeze").onclick=()=>{frozen=!frozen;$("freeze").classList.toggle("on",frozen)};
+$("clear").onclick=()=>{found=[];tracks=[];showFb();draw()};
+$("cap").onclick=()=>{capture={sum:new Float64Array(an.frequencyBinCount),n:0,end:performance.now()+8000};$("cap").disabled=true};
+for(const name of Object.keys(SRC)){const b=document.createElement("button");b.textContent=name;b.onclick=()=>{cur=name;showSrc()};$("src").append(b)}
+addEventListener("resize",draw);
+$("tone").innerHTML='<tr><td colspan="4">No tone check run yet.</td></tr>';
+showFb();showSrc();
+</script>
+</body>
+</html>
